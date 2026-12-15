@@ -4,14 +4,16 @@
 >
 > This is a modified fork of [SideScreen](https://github.com/tranvuongquocdat/SideScreen) (changed December 2026) that adds a macOS-host **Trackpad** touch mode so your Android tablet surface works like a relative laptop trackpad instead of jumping the cursor to the tap point. No Android client or wire-protocol changes are required.
 >
-> - **Trackpad mode**: relative cursor movement with pointer speed (0.5×–3.0×) and velocity acceleration, adjustable scroll speed (0.2×–3.0×) and natural scrolling toggle, multi-display cursor crossing, and inversion of Android's 1-finger touch prediction. Enable it in **Settings → General → Touch Control → Touch Mode → Trackpad**.
-> - **Gestures**:
+> - **Trackpad mode**: relative cursor movement with pointer speed (0.5×–3.0×) and velocity acceleration, adjustable scroll speed (0.2×–3.0×), multi-display cursor crossing, and inversion of Android's 1-finger touch prediction. Scroll direction and multitouch gestures follow **System Settings → Trackpad** (one-finger tap-to-click stays enabled). Enable it in **Settings → General → Touch Control → Touch Mode → Trackpad**.
+> - **Gestures** (following System Settings → Trackpad):
 >   - 1-finger drag — move cursor
->   - Tap — left click (supports double- and triple-click)
+>   - Tap — left click (always on; supports double- and triple-click)
 >   - Tap then drag — left-button drag
 >   - Two-finger tap — right click
->   - Two-finger drag — scroll (with momentum)
+>   - Two-finger drag — scroll horizontally or vertically (with momentum) and swipe back/forward between pages at horizontal edges
 >   - Two-finger pinch — zoom (`⌘` + scroll)
+>   - Three-finger tap — Look Up (`⌃⌘D`)
+>   - Three- or four-finger swipe — Mission Control, App Exposé, and switch Spaces
 > - **Build**: run `./scripts/build_mac.sh` to build `SideScreenTrackpad.app` (`io.github.lingmulongtai.sidescreen-trackpad`) and `SideScreenTrackpad-<version>-mac-universal.dmg`, which can sit alongside the official `SideScreen.app`.
 > - **No auto-update**: Sparkle update checks are disabled in this fork so upstream releases never overwrite it.
 
@@ -203,7 +205,7 @@ First-time setup still needs a screen once to grant Screen Recording permission;
 | HiDPI (Retina) | On/Off | Off |
 | Gaming Boost | On/Off (1 Gbps, 120 Hz) | Off |
 | Touch Input | On/Off | On |
-| Touch Mode | Direct, Trackpad (Pointer Speed 0.5×–3.0×, Scroll Speed 0.2×–3.0×, Natural Scrolling On/Off) | Direct (1.0×, 1.0×, On) |
+| Touch Mode | Direct, Trackpad (Pointer Speed 0.5×–3.0×, Scroll Speed 0.2×–3.0×; gestures & scroll direction follow System Settings → Trackpad) | Direct (1.0×, 1.0×) |
 
 ---
 
