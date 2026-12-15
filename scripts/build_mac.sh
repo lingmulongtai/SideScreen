@@ -11,9 +11,9 @@ echo "Building version $VERSION..."
 
 cd "$ROOT_DIR/MacHost"
 
-# Kill running instance
-echo "Stopping running Side Screen..."
-pkill -f SideScreen 2>/dev/null || true
+# Kill running instance of this fork only
+echo "Stopping running Side Screen Trackpad..."
+pkill -f "SideScreenTrackpad\.app/Contents/MacOS" 2>/dev/null || true
 sleep 0.5
 
 # Clean old build
@@ -30,7 +30,7 @@ cp "$BIN_DIR/SideScreen" .build/release-universal/SideScreen
 lipo -archs .build/release-universal/SideScreen
 
 # Create .app bundle
-APP_NAME="SideScreen"
+APP_NAME="SideScreenTrackpad"
 APP_DIR="$ROOT_DIR/$APP_NAME.app"
 
 echo "Creating app bundle..."
@@ -64,11 +64,11 @@ cat > "$APP_DIR/Contents/Info.plist" << EOF
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.sidescreen.app</string>
+    <string>io.github.lingmulongtai.sidescreen-trackpad</string>
     <key>CFBundleName</key>
-    <string>Side Screen</string>
+    <string>Side Screen Trackpad</string>
     <key>CFBundleDisplayName</key>
-    <string>Side Screen</string>
+    <string>Side Screen Trackpad</string>
     <key>CFBundleVersion</key>
     <string>$VERSION</string><!-- VERSION -->
     <key>CFBundleShortVersionString</key>
@@ -79,12 +79,6 @@ cat > "$APP_DIR/Contents/Info.plist" << EOF
     <string>13.0</string>
     <key>LSUIElement</key>
     <false/>
-    <key>SUFeedURL</key>
-    <string>https://github.com/tranvuongquocdat/SideScreen/releases/latest/download/appcast.xml</string>
-    <key>SUPublicEDKey</key>
-    <string>7bJdS/tTNvOEUEobUTrH7IxJsg/FBZcmSHyzY4ZU97I=</string>
-    <key>SUEnableAutomaticChecks</key>
-    <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
@@ -127,8 +121,8 @@ echo "Creating DMG..."
 DMG_DIR=$(mktemp -d)
 cp -R "$APP_DIR" "$DMG_DIR/"
 ln -s /Applications "$DMG_DIR/Applications"
-DMG_PATH="$ROOT_DIR/SideScreen-${VERSION}-mac-universal.dmg"
-hdiutil create -volname "Side Screen" -srcfolder "$DMG_DIR" -ov -format UDZO "$DMG_PATH"
+DMG_PATH="$ROOT_DIR/SideScreenTrackpad-${VERSION}-mac-universal.dmg"
+hdiutil create -volname "Side Screen Trackpad" -srcfolder "$DMG_DIR" -ov -format UDZO "$DMG_PATH"
 if [ -n "${SIDESCREEN_SIGN_IDENTITY:-}" ]; then
     codesign --sign "$SIDESCREEN_SIGN_IDENTITY" --timestamp "$DMG_PATH"
     [ -n "${APPSTORE_API_KEY_P8:-}" ] && "$ROOT_DIR/scripts/notarize.sh" "$DMG_PATH"
