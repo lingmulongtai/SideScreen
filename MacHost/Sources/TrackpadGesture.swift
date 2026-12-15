@@ -19,6 +19,8 @@ enum TrackpadAction: Equatable {
 
 struct TrackpadGesture {
     var pointerSpeed: CGFloat = 1
+    var scrollSpeed: CGFloat = 1
+    var naturalScrolling = true
 
     private enum Constants {
         static let slop: CGFloat = 8
@@ -28,7 +30,7 @@ struct TrackpadGesture {
         static let twoFingerTapMaxDurationNs: UInt64 = 300_000_000
         static let pinchThreshold: CGFloat = 20
         static let scrollThreshold: CGFloat = 8
-        static let scrollSensitivity: CGFloat = 1.2
+        static let scrollSensitivity: CGFloat = 0.6
         static let zoomSensitivity: CGFloat = 0.5
         static let momentumMaxDelayNs: UInt64 = 50_000_000
         static let momentumMinSpeed: CGFloat = 2
@@ -279,8 +281,10 @@ struct TrackpadGesture {
             var actions: [TrackpadAction] = []
             switch state {
             case .twoFingerScroll:
-                let rawDX = (midpoint.x - twoFingerLastMidpoint.x) * Constants.scrollSensitivity
-                let rawDY = (midpoint.y - twoFingerLastMidpoint.y) * Constants.scrollSensitivity
+                let direction: CGFloat = naturalScrolling ? 1 : -1
+                let scrollScale = Constants.scrollSensitivity * scrollSpeed * direction
+                let rawDX = (midpoint.x - twoFingerLastMidpoint.x) * scrollScale
+                let rawDY = (midpoint.y - twoFingerLastMidpoint.y) * scrollScale
 
                 let dtNs = now >= twoFingerLastTime ? (now - twoFingerLastTime) : 0
                 let dtMs = max(CGFloat(dtNs) / 1_000_000, Constants.minDtSeconds * 1000)
