@@ -1190,24 +1190,22 @@ struct SettingsView: View {
                     if settings.touchMode == .trackpad {
                         Divider()
 
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text("Pointer Speed")
-                                    .font(.system(size: 12, weight: .medium))
-                                Spacer()
-                                Text(String(format: "%.1f×", settings.pointerSpeed))
-                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                    .foregroundColor(.secondary)
-                            }
+                        VStack(alignment: .leading, spacing: 10) {
+                            speedSliderRow(title: "Pointer Speed", value: $settings.pointerSpeed, range: 0.5...3.0)
 
-                            HStack(spacing: 8) {
-                                Text("0.5×")
-                                    .font(.system(size: 9))
-                                    .foregroundColor(.secondary)
-                                Slider(value: $settings.pointerSpeed, in: 0.5...3.0, step: 0.1)
-                                Text("3.0×")
-                                    .font(.system(size: 9))
-                                    .foregroundColor(.secondary)
+                            speedSliderRow(title: "Scroll Speed", value: $settings.scrollSpeed, range: 0.2...3.0)
+
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Natural Scrolling")
+                                        .font(.system(size: 12, weight: .medium))
+                                    Text("Content follows your fingers")
+                                        .font(.system(size: 10))
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Toggle("", isOn: $settings.naturalScrolling)
+                                    .labelsHidden()
                             }
 
                             Text("Tap = click · Two-finger tap = right click · Two fingers = scroll · Pinch = zoom · Tap then drag = drag")
@@ -1260,6 +1258,34 @@ struct SettingsView: View {
     }
 
     // MARK: - Shared pieces
+
+    private func speedSliderRow(
+        title: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        step: Double = 0.1
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 12, weight: .medium))
+                Spacer()
+                Text(String(format: "%.1f×", value.wrappedValue))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundColor(.secondary)
+            }
+
+            HStack(spacing: 8) {
+                Text(String(format: "%.1f×", range.lowerBound))
+                    .font(.system(size: 9))
+                    .foregroundColor(.secondary)
+                Slider(value: value, in: range, step: step)
+                Text(String(format: "%.1f×", range.upperBound))
+                    .font(.system(size: 9))
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
 
     private func appActionRow(title: String, detail: String, button: String, role: ButtonRole? = nil, action: @escaping () -> Void) -> some View {
         HStack {
@@ -1818,6 +1844,12 @@ class DisplaySettings: ObservableObject {
     @Published var pointerSpeed: Double {
         didSet { save("pointerSpeed", pointerSpeed) }
     }
+    @Published var scrollSpeed: Double {
+        didSet { save("scrollSpeed", scrollSpeed) }
+    }
+    @Published var naturalScrolling: Bool {
+        didSet { save("naturalScrolling", naturalScrolling) }
+    }
     @Published var connectionMode: ConnectionMode {
         didSet { save("connectionMode", connectionMode.rawValue) }
     }
@@ -1878,6 +1910,9 @@ class DisplaySettings: ObservableObject {
         self.touchMode = TouchMode(rawValue: touchModeRaw) ?? .direct
         let storedPointerSpeed = defaults.object(forKey: keyPrefix + "pointerSpeed") as? Double ?? 1.0
         self.pointerSpeed = min(max(storedPointerSpeed, 0.5), 3.0)
+        let storedScrollSpeed = defaults.object(forKey: keyPrefix + "scrollSpeed") as? Double ?? 1.0
+        self.scrollSpeed = min(max(storedScrollSpeed, 0.2), 3.0)
+        self.naturalScrolling = defaults.object(forKey: keyPrefix + "naturalScrolling") as? Bool ?? true
         let modeRaw = defaults.string(forKey: keyPrefix + "connectionMode") ?? ConnectionMode.usb.rawValue
         self.connectionMode = ConnectionMode(rawValue: modeRaw) ?? .usb
         self.autoStartStreamingOnLaunch = defaults.object(forKey: keyPrefix + "autoStartStreamingOnLaunch") as? Bool ?? false
@@ -1989,7 +2024,7 @@ class DisplaySettings: ObservableObject {
         let keys = ["resolution", "refreshRate", "hiDPI", "bitrate", "quality",
                     "gamingBoost", "port", "rotation", "flipHorizontal", "flipVertical", "showAllResolutions",
                     "customWidth", "customHeight", "touchEnabled", "touchMode", "pointerSpeed",
-                    "autoStartStreamingOnLaunch", "startupMode"]
+                    "scrollSpeed", "naturalScrolling", "autoStartStreamingOnLaunch", "startupMode"]
         for key in keys {
             defaults.removeObject(forKey: keyPrefix + key)
         }
@@ -2010,6 +2045,8 @@ class DisplaySettings: ObservableObject {
         touchEnabled = true
         touchMode = .direct
         pointerSpeed = 1.0
+        scrollSpeed = 1.0
+        naturalScrolling = true
         autoStartStreamingOnLaunch = false
         startupMode = .usb
 

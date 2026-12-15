@@ -1028,6 +1028,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         trackpadGesture.pointerSpeed = CGFloat(settings.pointerSpeed)
+        trackpadGesture.scrollSpeed = CGFloat(settings.scrollSpeed)
+        trackpadGesture.naturalScrolling = settings.naturalScrolling
         let now = DispatchTime.now().uptimeNanoseconds
         let actions = trackpadGesture.handle(p1: p1, p2: p2, pointerCount: pointerCount, action: action, now: now)
         performTrackpadActions(actions)
