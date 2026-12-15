@@ -281,7 +281,7 @@ final class TrackpadGestureTests: XCTestCase {
         XCTAssertEqual(sendOne(&g, at: p1Start, action: 0, now: 1000 * ms), [])
         XCTAssertEqual(sendTwo(&g, p1: p1Start, p2: p2Start, action: 0, now: 1010 * ms), [])
 
-        // Cross 8pt scroll threshold (move +10pt in y -> delta * 1.2 = 12)
+        // Cross 8pt scroll threshold (move +10pt in y -> delta * 0.6 = 6)
         let firstScroll = sendTwo(
             &g,
             p1: CGPoint(x: 100, y: 110),
@@ -289,15 +289,13 @@ final class TrackpadGestureTests: XCTestCase {
             action: 1,
             now: 1026 * ms
         )
-        XCTAssertEqual(firstScroll, [.scroll(dx: 0, dy: 12)])
+        XCTAssertEqual(firstScroll, [.scroll(dx: 0, dy: 6)])
 
-        // Slow sub-pixel scrolling: 0.4 pt per step -> 0.48 px per step
-        // Step 1: 0.48 -> 0 (rem 0.48)
-        // Step 2: 0.96 -> 0 (rem 0.96)
-        // Step 3: 1.44 -> 1 (rem 0.44)
+        // Slow sub-pixel scrolling: 0.4 pt per step -> 0.24 px per step
+        // 10 * 0.24 = 2.4 -> should emit two 1-px scrolls without truncating to 0
         var y: CGFloat = 110
         var emittedSubPixel: [Int32] = []
-        for step in 1...5 {
+        for step in 1...10 {
             y += 0.4
             let res = sendTwo(
                 &g,
@@ -313,7 +311,6 @@ final class TrackpadGestureTests: XCTestCase {
                 }
             }
         }
-        // 5 * 0.48 = 2.4 -> should have emitted two 1-px scrolls
         XCTAssertEqual(emittedSubPixel, [1, 1])
     }
 
@@ -401,7 +398,7 @@ final class TrackpadGestureTests: XCTestCase {
         var g1 = TrackpadGesture()
         _ = sendOne(&g1, at: CGPoint(x: 100, y: 100), action: 0, now: 1000 * ms)
         _ = sendTwo(&g1, p1: CGPoint(x: 100, y: 100), p2: CGPoint(x: 200, y: 100), action: 0, now: 1010 * ms)
-        // Move +20pt in 16ms -> rawDY = 24 px per 16ms tick
+        // Move +20pt in 16ms -> rawDY = 12 px per 16ms tick
         _ = sendTwo(&g1, p1: CGPoint(x: 100, y: 120), p2: CGPoint(x: 200, y: 120), action: 1, now: 1026 * ms)
         let liftFast = sendTwo(&g1, p1: CGPoint(x: 100, y: 120), p2: CGPoint(x: 200, y: 120), action: 2, now: 1040 * ms)
         guard case .momentum(let vx, let vy)? = liftFast.first else {
@@ -409,8 +406,8 @@ final class TrackpadGestureTests: XCTestCase {
             return
         }
         XCTAssertEqual(vx, 0, accuracy: 0.001)
-        // Real velocity (~24 px/16ms), NOT multiplied by 6x (144)
-        XCTAssertEqual(vy, 24, accuracy: 0.5)
+        // Real velocity (~12 px/16ms), NOT multiplied by 6x
+        XCTAssertEqual(vy, 12, accuracy: 0.5)
 
         // Case 2: fast scroll, then pause >= 50ms before lift -> no momentum
         var g2 = TrackpadGesture()
@@ -424,10 +421,65 @@ final class TrackpadGestureTests: XCTestCase {
         var g3 = TrackpadGesture()
         _ = sendOne(&g3, at: CGPoint(x: 100, y: 100), action: 0, now: 1000 * ms)
         _ = sendTwo(&g3, p1: CGPoint(x: 100, y: 100), p2: CGPoint(x: 200, y: 100), action: 0, now: 1010 * ms)
-        // Move 9pt over 200ms -> 10.8 px / 200ms = 0.864 px per 16ms tick
+        // Move 9pt over 200ms -> 5.4 px / 200ms = 0.432 px per 16ms tick
         _ = sendTwo(&g3, p1: CGPoint(x: 100, y: 109), p2: CGPoint(x: 200, y: 109), action: 1, now: 1210 * ms)
         let liftSlow = sendTwo(&g3, p1: CGPoint(x: 100, y: 109), p2: CGPoint(x: 200, y: 109), action: 2, now: 1220 * ms)
         XCTAssertEqual(liftSlow, [])
+    }
+
+    func testScrollSpeedScalesScrollAndMomentum() {
+        // 2x scrollSpeed: +10pt in 16ms -> 10 * 0.6 * 2.0 = 12 px and 12 px/16ms momentum
+        var fast = TrackpadGesture(scrollSpeed: 2.0)
+        _ = sendOne(&fast, at: CGPoint(x: 100, y: 100), action: 0, now: 1000 * ms)
+        _ = sendTwo(&fast, p1: CGPoint(x: 100, y: 100), p2: CGPoint(x: 200, y: 100), action: 0, now: 1010 * ms)
+        let fastScroll = sendTwo(&fast, p1: CGPoint(x: 100, y: 110), p2: CGPoint(x: 200, y: 110), action: 1, now: 1026 * ms)
+        XCTAssertEqual(fastScroll, [.scroll(dx: 0, dy: 12)])
+        let fastLift = sendTwo(&fast, p1: CGPoint(x: 100, y: 110), p2: CGPoint(x: 200, y: 110), action: 2, now: 1036 * ms)
+        guard case .momentum(let fastVX, let fastVY)? = fastLift.first else {
+            XCTFail("Expected momentum, got \(fastLift)")
+            return
+        }
+        XCTAssertEqual(fastVX, 0, accuracy: 0.001)
+        XCTAssertEqual(fastVY, 12, accuracy: 0.5)
+
+        // 0.5x scrollSpeed: +20pt in 16ms -> 20 * 0.6 * 0.5 = 6 px and 6 px/16ms momentum
+        var slow = TrackpadGesture(scrollSpeed: 0.5)
+        _ = sendOne(&slow, at: CGPoint(x: 100, y: 100), action: 0, now: 1000 * ms)
+        _ = sendTwo(&slow, p1: CGPoint(x: 100, y: 100), p2: CGPoint(x: 200, y: 100), action: 0, now: 1010 * ms)
+        let slowScroll = sendTwo(&slow, p1: CGPoint(x: 100, y: 120), p2: CGPoint(x: 200, y: 120), action: 1, now: 1026 * ms)
+        XCTAssertEqual(slowScroll, [.scroll(dx: 0, dy: 6)])
+        let slowLift = sendTwo(&slow, p1: CGPoint(x: 100, y: 120), p2: CGPoint(x: 200, y: 120), action: 2, now: 1036 * ms)
+        guard case .momentum(let slowVX, let slowVY)? = slowLift.first else {
+            XCTFail("Expected momentum, got \(slowLift)")
+            return
+        }
+        XCTAssertEqual(slowVX, 0, accuracy: 0.001)
+        XCTAssertEqual(slowVY, 6, accuracy: 0.5)
+    }
+
+    func testNaturalScrollingFalseFlipsBothScrollAxesAndMomentum() {
+        var g = TrackpadGesture(scrollSpeed: 1.0, naturalScrolling: false)
+        _ = sendOne(&g, at: CGPoint(x: 100, y: 100), action: 0, now: 1000 * ms)
+        _ = sendTwo(&g, p1: CGPoint(x: 100, y: 100), p2: CGPoint(x: 200, y: 100), action: 0, now: 1010 * ms)
+
+        // Move (+10, +20) in 16ms -> (-6, -12) when naturalScrolling is false
+        let scroll = sendTwo(&g, p1: CGPoint(x: 110, y: 120), p2: CGPoint(x: 210, y: 120), action: 1, now: 1026 * ms)
+        XCTAssertEqual(scroll, [.scroll(dx: -6, dy: -12)])
+
+        let lift = sendTwo(&g, p1: CGPoint(x: 110, y: 120), p2: CGPoint(x: 210, y: 120), action: 2, now: 1036 * ms)
+        guard case .momentum(let vx, let vy)? = lift.first else {
+            XCTFail("Expected flipped momentum, got \(lift)")
+            return
+        }
+        XCTAssertEqual(vx, -6, accuracy: 0.5)
+        XCTAssertEqual(vy, -12, accuracy: 0.5)
+
+        // Zoom remains unaffected by scrollSpeed / naturalScrolling
+        var zoomGesture = TrackpadGesture(scrollSpeed: 2.0, naturalScrolling: false)
+        _ = sendOne(&zoomGesture, at: CGPoint(x: 100, y: 100), action: 0, now: 2000 * ms)
+        _ = sendTwo(&zoomGesture, p1: CGPoint(x: 100, y: 100), p2: CGPoint(x: 200, y: 100), action: 0, now: 2010 * ms)
+        let zoom = sendTwo(&zoomGesture, p1: CGPoint(x: 88, y: 100), p2: CGPoint(x: 212, y: 100), action: 1, now: 2026 * ms)
+        XCTAssertEqual(zoom, [.zoom(12)])
     }
 
     func testStrayEventsWithoutDownAreNoOps() {
