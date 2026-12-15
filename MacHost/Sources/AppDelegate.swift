@@ -967,12 +967,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var momentumVelocityX: CGFloat = 0
     private var momentumVelocityY: CGFloat = 0
     private var lastMomentumPosition: CGPoint?
+    private var momentumPhased = false
+    private var momentumNeedsBegin = false
 
     // Trackpad mode state
     private var trackpadGesture = TrackpadGesture()
+    private var trackpadPreferences = SystemTrackpadPreferences.current()
     private var trackedCursorPosition: CGPoint = .zero
     private var hasTrackedCursorPosition = false
     private var trackpadDragging = false
+    private var trackpadScrollPendingBegin = false
+    private var trackpadScrollActive = false
 
     // MARK: - Touch Entry Point
 
@@ -1019,7 +1024,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleTrackpadTouch(p1: CGPoint, p2: CGPoint, pointerCount: Int, action: Int) {
         if action == 0 {
             stopMomentumScroll()
-            if pointerCount == 1 || !hasTrackedCursorPosition {
+            if pointerCount == 1 {
+                trackpadPreferences = SystemTrackpadPreferences.current()
+                if let location = CGEvent(source: nil)?.location {
+                    trackedCursorPosition = location
+                    hasTrackedCursorPosition = true
+                }
+            } else if !hasTrackedCursorPosition {
                 if let location = CGEvent(source: nil)?.location {
                     trackedCursorPosition = location
                     hasTrackedCursorPosition = true
@@ -1029,7 +1040,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         trackpadGesture.pointerSpeed = CGFloat(settings.pointerSpeed)
         trackpadGesture.scrollSpeed = CGFloat(settings.scrollSpeed)
-        trackpadGesture.naturalScrolling = settings.naturalScrolling
+        trackpadGesture.naturalScrolling = trackpadPreferences.naturalScrolling
         let now = DispatchTime.now().uptimeNanoseconds
         let actions = trackpadGesture.handle(p1: p1, p2: p2, pointerCount: pointerCount, action: action, now: now)
         performTrackpadActions(actions)
@@ -1055,7 +1066,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 performClick(at: trackedCursorPosition, clickCount: count)
 
             case .rightClick:
-                performRightClick(at: trackedCursorPosition)
+                if trackpadPreferences.rightClickEnabled {
+                    performRightClick(at: trackedCursorPosition)
+                }
 
             case .dragBegin:
                 trackpadDragging = true
@@ -1065,15 +1078,103 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 trackpadDragging = false
                 injectMouseUp(at: trackedCursorPosition)
 
+            case .scrollBegan:
+                if trackpadPreferences.scrollEnabled {
+                    trackpadScrollPendingBegin = true
+                    trackpadScrollActive = false
+                }
+
             case .scroll(let dx, let dy):
-                injectScrollEvent(deltaX: CGFloat(dx), deltaY: CGFloat(dy), at: nil)
+                if trackpadPreferences.scrollEnabled {
+                    if trackpadScrollPendingBegin {
+                        trackpadScrollPendingBegin = false
+                        trackpadScrollActive = true
+                        postTrackpadScroll(deltaX: dx, deltaY: dy, phase: .began)
+                    } else if trackpadScrollActive {
+                        postTrackpadScroll(deltaX: dx, deltaY: dy, phase: .changed)
+                    } else {
+                        trackpadScrollActive = true
+                        postTrackpadScroll(deltaX: dx, deltaY: dy, phase: .began)
+                    }
+                }
+
+            case .scrollEnded:
+                if trackpadScrollActive {
+                    postTrackpadScroll(deltaX: 0, deltaY: 0, phase: .ended)
+                    trackpadScrollActive = false
+                }
+                trackpadScrollPendingBegin = false
 
             case .momentum(let vx, let vy):
-                startMomentumScroll(velocityX: vx, velocityY: vy, at: nil)
+                if trackpadPreferences.scrollEnabled && trackpadPreferences.momentumScrollEnabled {
+                    startMomentumScroll(velocityX: vx, velocityY: vy, at: nil, phased: true)
+                }
 
             case .zoom(let delta):
-                injectZoomEvent(delta: delta, at: nil)
+                if trackpadPreferences.pinchEnabled {
+                    injectZoomEvent(delta: delta, at: nil)
+                }
+
+            case .swipe(let direction, let fingers):
+                if let swipeAction = resolveSwipeAction(
+                    direction: direction,
+                    fingers: fingers,
+                    preferences: trackpadPreferences
+                ) {
+                    performSystemSwipe(swipeAction)
+                }
+
+            case .threeFingerTap:
+                if trackpadPreferences.threeFingerTapGesture == 2 {
+                    performLookUp()
+                }
             }
+        }
+    }
+
+    private func postTrackpadScroll(deltaX: Int32, deltaY: Int32, phase: TrackpadScrollPhase) {
+        if let companion = makeTrackpadScrollGestureCompanionEvent(
+            source: eventSource,
+            deltaX: deltaX,
+            phase: phase
+        ) {
+            companion.post(tap: .cghidEventTap)
+        }
+        if let event = makeTrackpadScrollEvent(
+            source: eventSource,
+            deltaX: deltaX,
+            deltaY: deltaY,
+            phase: phase,
+            location: nil
+        ) {
+            event.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func performSystemSwipe(_ action: SystemSwipeAction) {
+        let keyCode: CGKeyCode
+        switch action {
+        case .missionControl: keyCode = 126 // Control+Up
+        case .appExpose: keyCode = 125      // Control+Down
+        case .spaceLeft: keyCode = 123      // Control+Left
+        case .spaceRight: keyCode = 124     // Control+Right
+        }
+        postShortcut(keyCode: keyCode, flags: [.maskControl, .maskSecondaryFn])
+    }
+
+    private func performLookUp() {
+        // Control+Command+D (key code 2) — macOS Look Up shortcut
+        postShortcut(keyCode: 2, flags: [.maskControl, .maskCommand])
+    }
+
+    private func postShortcut(keyCode: CGKeyCode, flags: CGEventFlags) {
+        if let down = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: true) {
+            down.flags = flags
+            down.post(tap: .cghidEventTap)
+        }
+        if let up = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false) {
+            up.flags = flags
+            up.post(tap: .cghidEventTap)
         }
     }
 
@@ -1392,11 +1493,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Momentum Scrolling
 
-    private func startMomentumScroll(velocityX: CGFloat, velocityY: CGFloat, at position: CGPoint?) {
+    private func startMomentumScroll(
+        velocityX: CGFloat,
+        velocityY: CGFloat,
+        at position: CGPoint?,
+        phased: Bool = false
+    ) {
         stopMomentumScroll()
         momentumVelocityX = velocityX
         momentumVelocityY = velocityY
         lastMomentumPosition = position
+        momentumPhased = phased
+        momentumNeedsBegin = phased
         momentumTimer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { [weak self] _ in
             self?.momentumTick()
         }
@@ -1411,16 +1519,28 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        injectScrollEvent(deltaX: momentumVelocityX, deltaY: momentumVelocityY, at: lastMomentumPosition)
+        if momentumPhased {
+            let phase: TrackpadScrollPhase = momentumNeedsBegin ? .momentumBegin : .momentumContinue
+            momentumNeedsBegin = false
+            postTrackpadScroll(deltaX: Int32(momentumVelocityX), deltaY: Int32(momentumVelocityY), phase: phase)
+        } else {
+            injectScrollEvent(deltaX: momentumVelocityX, deltaY: momentumVelocityY, at: lastMomentumPosition)
+        }
         momentumVelocityX *= decay
         momentumVelocityY *= decay
     }
 
     private func stopMomentumScroll() {
+        let shouldSendMomentumEnd = momentumPhased && !momentumNeedsBegin
         momentumTimer?.invalidate()
         momentumTimer = nil
         momentumVelocityX = 0
         momentumVelocityY = 0
+        momentumPhased = false
+        momentumNeedsBegin = false
+        if shouldSendMomentumEnd {
+            postTrackpadScroll(deltaX: 0, deltaY: 0, phase: .momentumEnd)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
