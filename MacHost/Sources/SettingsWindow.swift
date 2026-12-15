@@ -1150,7 +1150,7 @@ struct SettingsView: View {
 
         // Touch Control
         FrostedGroupBox(title: "Touch Control", icon: "hand.tap") {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Enable Touch Input")
@@ -1164,7 +1164,59 @@ struct SettingsView: View {
                         .labelsHidden()
                 }
 
-                if !settings.touchEnabled {
+                if settings.touchEnabled {
+                    Divider()
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Touch Mode")
+                                .font(.system(size: 12, weight: .medium))
+                            Text(settings.touchMode == .trackpad
+                                ? "Use the tablet surface as a relative trackpad"
+                                : "Tap directly where you want to click")
+                                .font(.system(size: 10))
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Picker("", selection: $settings.touchMode) {
+                            Text("Direct").tag(TouchMode.direct)
+                            Text("Trackpad").tag(TouchMode.trackpad)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 150)
+                    }
+
+                    if settings.touchMode == .trackpad {
+                        Divider()
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Pointer Speed")
+                                    .font(.system(size: 12, weight: .medium))
+                                Spacer()
+                                Text(String(format: "%.1f×", settings.pointerSpeed))
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            }
+
+                            HStack(spacing: 8) {
+                                Text("0.5×")
+                                    .font(.system(size: 9))
+                                    .foregroundColor(.secondary)
+                                Slider(value: $settings.pointerSpeed, in: 0.5...3.0, step: 0.1)
+                                Text("3.0×")
+                                    .font(.system(size: 9))
+                                    .foregroundColor(.secondary)
+                            }
+
+                            Text("Tap = click · Two-finger tap = right click · Two fingers = scroll · Pinch = zoom · Tap then drag = drag")
+                                .font(.system(size: 10))
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                } else {
                     Text("Touch input is disabled — tablet is display-only")
                         .font(.system(size: 10))
                         .foregroundColor(.orange)
@@ -1760,6 +1812,12 @@ class DisplaySettings: ObservableObject {
     @Published var touchEnabled: Bool {
         didSet { save("touchEnabled", touchEnabled) }
     }
+    @Published var touchMode: TouchMode {
+        didSet { save("touchMode", touchMode.rawValue) }
+    }
+    @Published var pointerSpeed: Double {
+        didSet { save("pointerSpeed", pointerSpeed) }
+    }
     @Published var connectionMode: ConnectionMode {
         didSet { save("connectionMode", connectionMode.rawValue) }
     }
@@ -1816,6 +1874,10 @@ class DisplaySettings: ObservableObject {
         self.customWidth = defaults.object(forKey: keyPrefix + "customWidth") as? Int ?? 1920
         self.customHeight = defaults.object(forKey: keyPrefix + "customHeight") as? Int ?? 1200
         self.touchEnabled = defaults.object(forKey: keyPrefix + "touchEnabled") as? Bool ?? true
+        let touchModeRaw = defaults.string(forKey: keyPrefix + "touchMode") ?? TouchMode.direct.rawValue
+        self.touchMode = TouchMode(rawValue: touchModeRaw) ?? .direct
+        let storedPointerSpeed = defaults.object(forKey: keyPrefix + "pointerSpeed") as? Double ?? 1.0
+        self.pointerSpeed = min(max(storedPointerSpeed, 0.5), 3.0)
         let modeRaw = defaults.string(forKey: keyPrefix + "connectionMode") ?? ConnectionMode.usb.rawValue
         self.connectionMode = ConnectionMode(rawValue: modeRaw) ?? .usb
         self.autoStartStreamingOnLaunch = defaults.object(forKey: keyPrefix + "autoStartStreamingOnLaunch") as? Bool ?? false
@@ -1926,7 +1988,8 @@ class DisplaySettings: ObservableObject {
     func resetToDefaults() {
         let keys = ["resolution", "refreshRate", "hiDPI", "bitrate", "quality",
                     "gamingBoost", "port", "rotation", "flipHorizontal", "flipVertical", "showAllResolutions",
-                    "customWidth", "customHeight", "touchEnabled", "autoStartStreamingOnLaunch", "startupMode"]
+                    "customWidth", "customHeight", "touchEnabled", "touchMode", "pointerSpeed",
+                    "autoStartStreamingOnLaunch", "startupMode"]
         for key in keys {
             defaults.removeObject(forKey: keyPrefix + key)
         }
@@ -1945,6 +2008,8 @@ class DisplaySettings: ObservableObject {
         customWidth = 1920
         customHeight = 1200
         touchEnabled = true
+        touchMode = .direct
+        pointerSpeed = 1.0
         autoStartStreamingOnLaunch = false
         startupMode = .usb
 
