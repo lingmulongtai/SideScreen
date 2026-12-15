@@ -6,15 +6,26 @@ enum TouchMode: String {
     case trackpad
 }
 
+enum SwipeDirection: Equatable {
+    case up
+    case down
+    case left
+    case right
+}
+
 enum TrackpadAction: Equatable {
     case move(dx: CGFloat, dy: CGFloat)   // points, gain already applied; a drag if between dragBegin/dragEnd
     case click(count: Int)                // left click at the cursor, click state = count
     case rightClick
     case dragBegin
     case dragEnd
+    case scrollBegan
     case scroll(dx: Int32, dy: Int32)
+    case scrollEnded
     case momentum(vx: CGFloat, vy: CGFloat) // pixels per 16 ms tick
     case zoom(Int32)
+    case swipe(SwipeDirection, fingers: Int)
+    case threeFingerTap
 }
 
 struct TrackpadGesture {
@@ -30,6 +41,7 @@ struct TrackpadGesture {
         static let twoFingerTapMaxDurationNs: UInt64 = 300_000_000
         static let pinchThreshold: CGFloat = 20
         static let scrollThreshold: CGFloat = 8
+        static let swipeThreshold: CGFloat = 60
         static let scrollSensitivity: CGFloat = 0.6
         static let zoomSensitivity: CGFloat = 0.5
         static let momentumMaxDelayNs: UInt64 = 50_000_000
@@ -50,10 +62,16 @@ struct TrackpadGesture {
         case twoFingerPending(canTap: Bool)
         case twoFingerScroll
         case twoFingerPinch
+        case multiFinger
         case ignoringAfterTwoFinger
+        case ignoringUntilAllUp
     }
 
     private var state: State = .idle
+    private var fingerCount: Int = 0
+    private var multiFingerAnchor: CGPoint = .zero
+    private var multiFingerCanTap: Bool = false
+    private var pendingThreeFingerTap: Bool = false
 
     // Single-finger tracking
     private var firstFingerDownTime: UInt64 = 0
@@ -90,9 +108,14 @@ struct TrackpadGesture {
     }
 
     mutating func cancel() -> [TrackpadAction] {
-        let wasDragging = (state == .dragging)
+        var actions: [TrackpadAction] = []
+        if state == .dragging {
+            actions.append(.dragEnd)
+        } else if state == .twoFingerScroll {
+            actions.append(.scrollEnded)
+        }
         resetAllState()
-        return wasDragging ? [.dragEnd] : []
+        return actions
     }
 
     // MARK: - Single-Finger Handling
@@ -111,9 +134,14 @@ struct TrackpadGesture {
     }
 
     private mutating func oneFingerDown(at point: CGPoint, now: UInt64) -> [TrackpadAction] {
+        fingerCount = 1
+        multiFingerCanTap = false
+        pendingThreeFingerTap = false
         var actions: [TrackpadAction] = []
         if state == .dragging {
             actions.append(.dragEnd)
+        } else if state == .twoFingerScroll {
+            actions.append(.scrollEnded)
         }
 
         let isTapContinuation: Bool
@@ -139,10 +167,16 @@ struct TrackpadGesture {
 
     private mutating func oneFingerMove(to predicted: CGPoint, now: UInt64) -> [TrackpadAction] {
         switch state {
-        case .idle, .ignoringAfterTwoFinger:
+        case .idle, .ignoringAfterTwoFinger, .ignoringUntilAllUp:
             return []
-        case .twoFingerPending, .twoFingerScroll, .twoFingerPinch:
+        case .twoFingerScroll:
             state = .ignoringAfterTwoFinger
+            return [.scrollEnded]
+        case .twoFingerPending, .twoFingerPinch:
+            state = .ignoringAfterTwoFinger
+            return []
+        case .multiFinger:
+            state = .ignoringUntilAllUp
             return []
         case .oneFingerPending, .moving, .dragging:
             break
@@ -194,6 +228,7 @@ struct TrackpadGesture {
     }
 
     private mutating func oneFingerUp(at point: CGPoint, now: UInt64) -> [TrackpadAction] {
+        fingerCount = 0
         switch state {
         case .idle:
             return []
@@ -201,6 +236,15 @@ struct TrackpadGesture {
         case .ignoringAfterTwoFinger:
             state = .idle
             return []
+
+        case .ignoringUntilAllUp:
+            let shouldEmitThreeFingerTap = pendingThreeFingerTap
+                && now >= firstFingerDownTime
+                && (now - firstFingerDownTime) <= Constants.twoFingerTapMaxDurationNs
+            pendingThreeFingerTap = false
+            multiFingerCanTap = false
+            state = .idle
+            return shouldEmitThreeFingerTap ? [.threeFingerTap] : []
 
         case .oneFingerPending(_, let nextTapCount):
             let elapsed = now >= firstFingerDownTime ? (now - firstFingerDownTime) : UInt64.max
@@ -223,13 +267,26 @@ struct TrackpadGesture {
             state = .idle
             return [.dragEnd]
 
-        case .twoFingerPending, .twoFingerScroll, .twoFingerPinch:
+        case .twoFingerScroll:
+            state = .idle
+            return [.scrollEnded]
+
+        case .twoFingerPending, .twoFingerPinch:
             state = .idle
             return []
+
+        case .multiFinger:
+            let shouldEmitThreeFingerTap = multiFingerCanTap
+                && now >= firstFingerDownTime
+                && (now - firstFingerDownTime) <= Constants.twoFingerTapMaxDurationNs
+            pendingThreeFingerTap = false
+            multiFingerCanTap = false
+            state = .idle
+            return shouldEmitThreeFingerTap ? [.threeFingerTap] : []
         }
     }
 
-    // MARK: - Two-Finger Handling
+    // MARK: - Two-Finger and Multi-Finger Handling
 
     private mutating func handleTwoFinger(p1: CGPoint, p2: CGPoint, action: Int, now: UInt64) -> [TrackpadAction] {
         let midpoint = CGPoint(x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5)
@@ -237,6 +294,42 @@ struct TrackpadGesture {
 
         switch action {
         case 0:
+            fingerCount = max(fingerCount, 1) + 1
+            clearTapChain()
+
+            if state == .ignoringUntilAllUp {
+                pendingThreeFingerTap = false
+                return []
+            }
+
+            if fingerCount >= 3 {
+                if state == .multiFinger {
+                    // 4th or 5th finger keeps the state and anchor, and cannot be a 3-finger tap.
+                    multiFingerCanTap = false
+                    return []
+                }
+                var actions: [TrackpadAction] = []
+                let canTap: Bool
+                switch state {
+                case .idle:
+                    firstFingerDownTime = now
+                    canTap = (fingerCount == 3)
+                case .oneFingerPending, .twoFingerPending(canTap: true):
+                    canTap = (fingerCount == 3)
+                case .dragging:
+                    actions.append(.dragEnd)
+                    canTap = false
+                case .twoFingerScroll:
+                    actions.append(.scrollEnded)
+                    canTap = false
+                case .moving, .twoFingerPending(canTap: false), .twoFingerPinch,
+                        .multiFinger, .ignoringAfterTwoFinger, .ignoringUntilAllUp:
+                    canTap = false
+                }
+                enterMultiFinger(anchor: midpoint, canTap: canTap)
+                return actions
+            }
+
             var actions: [TrackpadAction] = []
             let canTap: Bool
             switch state {
@@ -248,19 +341,41 @@ struct TrackpadGesture {
             case .dragging:
                 actions.append(.dragEnd)
                 canTap = false
-            case .moving, .twoFingerPending, .twoFingerScroll, .twoFingerPinch, .ignoringAfterTwoFinger:
+            case .twoFingerScroll:
+                actions.append(.scrollEnded)
+                canTap = false
+            case .moving, .twoFingerPending, .twoFingerPinch, .multiFinger,
+                    .ignoringAfterTwoFinger, .ignoringUntilAllUp:
                 canTap = false
             }
 
-            clearTapChain()
             anchorTwoFinger(midpoint: midpoint, distance: distance, now: now, canTap: canTap)
             return actions
 
         case 1:
-            if state == .ignoringAfterTwoFinger {
-                anchorTwoFinger(midpoint: midpoint, distance: distance, now: now, canTap: false)
+            if state == .multiFinger {
+                let dx = midpoint.x - multiFingerAnchor.x
+                let dy = midpoint.y - multiFingerAnchor.y
+                let travel = hypot(dx, dy)
+                if travel > Constants.slop {
+                    multiFingerCanTap = false
+                }
+                if travel > Constants.swipeThreshold {
+                    let direction: SwipeDirection
+                    if abs(dx) >= abs(dy) {
+                        direction = dx < 0 ? .left : .right
+                    } else {
+                        direction = dy < 0 ? .up : .down
+                    }
+                    let swipeFingers = min(fingerCount, 4)
+                    multiFingerCanTap = false
+                    pendingThreeFingerTap = false
+                    state = .ignoringUntilAllUp
+                    return [.swipe(direction, fingers: swipeFingers)]
+                }
                 return []
             }
+
             guard state == .twoFingerPending(canTap: true)
                     || state == .twoFingerPending(canTap: false)
                     || state == .twoFingerScroll
@@ -268,6 +383,7 @@ struct TrackpadGesture {
                 return []
             }
 
+            var actions: [TrackpadAction] = []
             if case .twoFingerPending = state {
                 let distChange = abs(distance - twoFingerStartDistance)
                 let midTravel = hypot(midpoint.x - twoFingerStartMidpoint.x, midpoint.y - twoFingerStartMidpoint.y)
@@ -275,13 +391,18 @@ struct TrackpadGesture {
                     state = .twoFingerPinch
                 } else if midTravel > Constants.scrollThreshold {
                     state = .twoFingerScroll
+                    actions.append(.scrollBegan)
                 }
             }
 
-            var actions: [TrackpadAction] = []
             switch state {
             case .twoFingerScroll:
-                let direction: CGFloat = naturalScrolling ? 1 : -1
+                // Empirically on macOS, posting positive CGEvent pixel scroll deltas
+                // scrolls opposite to macOS Natural Scrolling (verified when
+                // com.apple.swipescrolldirection == true). Invert the sign here so
+                // naturalScrolling == true matches macOS Natural Scrolling and
+                // naturalScrolling == false reverses it.
+                let direction: CGFloat = naturalScrolling ? -1 : 1
                 let scrollScale = Constants.scrollSensitivity * scrollSpeed * direction
                 let rawDX = (midpoint.x - twoFingerLastMidpoint.x) * scrollScale
                 let rawDY = (midpoint.y - twoFingerLastMidpoint.y) * scrollScale
@@ -329,7 +450,19 @@ struct TrackpadGesture {
             return actions
 
         case 2:
+            guard state != .idle else { return [] }
+            fingerCount = max(fingerCount - 1, 1)
+
             switch state {
+            case .multiFinger:
+                pendingThreeFingerTap = multiFingerCanTap
+                multiFingerCanTap = false
+                state = .ignoringUntilAllUp
+                return []
+
+            case .ignoringUntilAllUp:
+                return []
+
             case .twoFingerPending(let canTap):
                 state = .ignoringAfterTwoFinger
                 if canTap,
@@ -341,13 +474,14 @@ struct TrackpadGesture {
 
             case .twoFingerScroll:
                 state = .ignoringAfterTwoFinger
+                var actions: [TrackpadAction] = [.scrollEnded]
                 if let lastTime = lastScrollSampleTime,
                    now >= lastTime,
                    (now - lastTime) < Constants.momentumMaxDelayNs,
                    hypot(scrollVelocityX, scrollVelocityY) > Constants.momentumMinSpeed {
-                    return [.momentum(vx: scrollVelocityX, vy: scrollVelocityY)]
+                    actions.append(.momentum(vx: scrollVelocityX, vy: scrollVelocityY))
                 }
-                return []
+                return actions
 
             case .twoFingerPinch:
                 state = .ignoringAfterTwoFinger
@@ -363,6 +497,20 @@ struct TrackpadGesture {
     }
 
     // MARK: - Helpers
+
+    private mutating func enterMultiFinger(anchor: CGPoint, canTap: Bool) {
+        multiFingerAnchor = anchor
+        multiFingerCanTap = canTap
+        pendingThreeFingerTap = false
+        scrollRemainderX = 0
+        scrollRemainderY = 0
+        zoomRemainder = 0
+        scrollVelocityX = 0
+        scrollVelocityY = 0
+        hasScrollVelocity = false
+        lastScrollSampleTime = nil
+        state = .multiFinger
+    }
 
     private mutating func anchorTwoFinger(midpoint: CGPoint, distance: CGFloat, now: UInt64, canTap: Bool) {
         twoFingerStartMidpoint = midpoint
@@ -388,6 +536,10 @@ struct TrackpadGesture {
 
     private mutating func resetAllState() {
         state = .idle
+        fingerCount = 0
+        multiFingerAnchor = .zero
+        multiFingerCanTap = false
+        pendingThreeFingerTap = false
         firstFingerDownTime = 0
         oneFingerDownPosition = .zero
         recoveredPosition = .zero
