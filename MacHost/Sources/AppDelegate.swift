@@ -266,6 +266,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .dropFirst()
             .sink { [weak self] enabled in
                 self?.streamingServer?.touchEnabled = enabled
+                if !enabled {
+                    self?.cancelTouchInput(resetDirect: true)
+                }
+            }
+            .store(in: &cancellables)
+
+        // Reset active gestures when switching between Direct and Trackpad modes
+        // so a held drag button or long-press timer cannot carry over.
+        settings.$touchMode
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                self?.cancelTouchInput(resetDirect: true)
             }
             .store(in: &cancellables)
 
@@ -646,6 +659,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             streamingServer?.onClientDisconnected = { [weak self] in
                 guard let self = self else { return }
                 Task { @MainActor in
+                    self.cancelTouchInput(resetDirect: true)
                     self.settings.clientConnected = false
                     self.closeActiveProfile()
                     // Final lastConnected snapshot at the disconnect moment, then
@@ -890,6 +904,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func tearDownServerResources(saveDisplayPosition: Bool) {
+        cancelTouchInput(resetDirect: true)
         if saveDisplayPosition {
             virtualDisplayManager?.saveDisplayPosition()
         }
@@ -951,7 +966,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var momentumTimer: Timer?
     private var momentumVelocityX: CGFloat = 0
     private var momentumVelocityY: CGFloat = 0
-    private var lastMomentumPosition: CGPoint = .zero
+    private var lastMomentumPosition: CGPoint?
+
+    // Trackpad mode state
+    private var trackpadGesture = TrackpadGesture()
+    private var trackedCursorPosition: CGPoint = .zero
+    private var hasTrackedCursorPosition = false
+    private var trackpadDragging = false
 
     // MARK: - Touch Entry Point
 
@@ -981,10 +1002,103 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             y: bounds.origin.y + CGFloat(y2) * bounds.height
         )
 
+        if settings.touchMode == .trackpad {
+            handleTrackpadTouch(p1: p1, p2: p2, pointerCount: pointerCount, action: action)
+            return
+        }
+
         if pointerCount >= 2 {
             handleTwoFingerTouch(p1: p1, p2: p2, action: action)
         } else {
             handleOneFingerTouch(at: p1, action: action)
+        }
+    }
+
+    // MARK: - Trackpad Mode
+
+    private func handleTrackpadTouch(p1: CGPoint, p2: CGPoint, pointerCount: Int, action: Int) {
+        if action == 0 {
+            stopMomentumScroll()
+            if pointerCount == 1 || !hasTrackedCursorPosition {
+                if let location = CGEvent(source: nil)?.location {
+                    trackedCursorPosition = location
+                    hasTrackedCursorPosition = true
+                }
+            }
+        }
+
+        trackpadGesture.pointerSpeed = CGFloat(settings.pointerSpeed)
+        let now = DispatchTime.now().uptimeNanoseconds
+        let actions = trackpadGesture.handle(p1: p1, p2: p2, pointerCount: pointerCount, action: action, now: now)
+        performTrackpadActions(actions)
+    }
+
+    private func performTrackpadActions(_ actions: [TrackpadAction]) {
+        for action in actions {
+            switch action {
+            case .move(let dx, let dy):
+                trackedCursorPosition = clampedCursor(
+                    from: trackedCursorPosition,
+                    dx: dx,
+                    dy: dy,
+                    displays: activeDisplayBounds()
+                )
+                if trackpadDragging {
+                    injectMouseDragged(to: trackedCursorPosition)
+                } else {
+                    moveCursor(to: trackedCursorPosition)
+                }
+
+            case .click(let count):
+                performClick(at: trackedCursorPosition, clickCount: count)
+
+            case .rightClick:
+                performRightClick(at: trackedCursorPosition)
+
+            case .dragBegin:
+                trackpadDragging = true
+                injectMouseDown(at: trackedCursorPosition)
+
+            case .dragEnd:
+                trackpadDragging = false
+                injectMouseUp(at: trackedCursorPosition)
+
+            case .scroll(let dx, let dy):
+                injectScrollEvent(deltaX: CGFloat(dx), deltaY: CGFloat(dy), at: nil)
+
+            case .momentum(let vx, let vy):
+                startMomentumScroll(velocityX: vx, velocityY: vy, at: nil)
+
+            case .zoom(let delta):
+                injectZoomEvent(delta: delta, at: nil)
+            }
+        }
+    }
+
+    private func activeDisplayBounds() -> [CGRect] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else {
+            return []
+        }
+        var displayIDs = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &displayIDs, &count) == .success else {
+            return []
+        }
+        return displayIDs.prefix(Int(count)).map { CGDisplayBounds($0) }
+    }
+
+    private func cancelTouchInput(resetDirect: Bool = false) {
+        let actions = trackpadGesture.cancel()
+        performTrackpadActions(actions)
+        trackpadDragging = false
+        stopMomentumScroll()
+
+        if resetDirect {
+            cancelLongPressTimer()
+            if gestureState == .dragging {
+                injectMouseUp(at: touchLastPosition)
+            }
+            gestureState = .idle
         }
     }
 
@@ -1090,7 +1204,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
                 if timeSinceLastTap < GestureThresholds.doubleTapMaxTime
                     && distFromLastTap < GestureThresholds.doubleTapMaxDistance {
-                    performDoubleClick(at: point)
+                    performClick(at: point, clickCount: 2)
                     lastTapTime = 0  // Reset so triple tap doesn't trigger
                 } else {
                     performClick(at: point)
@@ -1195,24 +1309,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func performClick(at point: CGPoint) {
+    private func performClick(at point: CGPoint, clickCount: Int = 1) {
+        let count = Int64(clickCount)
         if let down = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left) {
-            down.setIntegerValueField(.mouseEventClickState, value: 1)
+            down.setIntegerValueField(.mouseEventClickState, value: count)
             down.post(tap: .cghidEventTap)
         }
         if let up = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) {
-            up.setIntegerValueField(.mouseEventClickState, value: 1)
-            up.post(tap: .cghidEventTap)
-        }
-    }
-
-    private func performDoubleClick(at point: CGPoint) {
-        if let down = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left) {
-            down.setIntegerValueField(.mouseEventClickState, value: 2)
-            down.post(tap: .cghidEventTap)
-        }
-        if let up = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) {
-            up.setIntegerValueField(.mouseEventClickState, value: 2)
+            up.setIntegerValueField(.mouseEventClickState, value: count)
             up.post(tap: .cghidEventTap)
         }
     }
@@ -1245,7 +1349,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func injectScrollEvent(deltaX: CGFloat, deltaY: CGFloat, at position: CGPoint) {
+    private func injectScrollEvent(deltaX: CGFloat, deltaY: CGFloat, at position: CGPoint?) {
         guard let scrollEvent = CGEvent(
             scrollWheelEvent2Source: eventSource,
             units: .pixel,
@@ -1254,11 +1358,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             wheel2: Int32(deltaX),
             wheel3: 0
         ) else { return }
-        scrollEvent.location = position
+        if let position = position {
+            scrollEvent.location = position
+        }
         scrollEvent.post(tap: .cghidEventTap)
     }
 
-    private func injectZoomEvent(delta: Int32, at position: CGPoint) {
+    private func injectZoomEvent(delta: Int32, at position: CGPoint?) {
         guard let scrollEvent = CGEvent(
             scrollWheelEvent2Source: eventSource,
             units: .pixel,
@@ -1267,7 +1373,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             wheel2: 0,
             wheel3: 0
         ) else { return }
-        scrollEvent.location = position
+        if let position = position {
+            scrollEvent.location = position
+        }
         // Set Cmd flag for zoom
         scrollEvent.flags = .maskCommand
         scrollEvent.post(tap: .cghidEventTap)
@@ -1282,7 +1390,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Momentum Scrolling
 
-    private func startMomentumScroll(velocityX: CGFloat, velocityY: CGFloat, at position: CGPoint) {
+    private func startMomentumScroll(velocityX: CGFloat, velocityY: CGFloat, at position: CGPoint?) {
         stopMomentumScroll()
         momentumVelocityX = velocityX
         momentumVelocityY = velocityY
