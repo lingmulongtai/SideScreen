@@ -1,0 +1,452 @@
+import CoreGraphics
+import Foundation
+
+enum TouchMode: String {
+    case direct
+    case trackpad
+}
+
+enum TrackpadAction: Equatable {
+    case move(dx: CGFloat, dy: CGFloat)   // points, gain already applied; a drag if between dragBegin/dragEnd
+    case click(count: Int)                // left click at the cursor, click state = count
+    case rightClick
+    case dragBegin
+    case dragEnd
+    case scroll(dx: Int32, dy: Int32)
+    case momentum(vx: CGFloat, vy: CGFloat) // pixels per 16 ms tick
+    case zoom(Int32)
+}
+
+struct TrackpadGesture {
+    var pointerSpeed: CGFloat = 1
+
+    private enum Constants {
+        static let slop: CGFloat = 8
+        static let tapMaxDurationNs: UInt64 = 250_000_000
+        static let multiTapMaxIntervalNs: UInt64 = 300_000_000
+        static let multiTapMaxDistance: CGFloat = 100
+        static let twoFingerTapMaxDurationNs: UInt64 = 300_000_000
+        static let pinchThreshold: CGFloat = 20
+        static let scrollThreshold: CGFloat = 8
+        static let scrollSensitivity: CGFloat = 1.2
+        static let zoomSensitivity: CGFloat = 0.5
+        static let momentumMaxDelayNs: UInt64 = 50_000_000
+        static let momentumMinSpeed: CGFloat = 2
+        static let minDtSeconds: CGFloat = 0.004
+        static let predictionLeadSeconds: CGFloat = 0.012
+        static let accelMinSpeed: CGFloat = 100
+        static let accelMaxSpeed: CGFloat = 1500
+        static let accelMinGain: CGFloat = 0.8
+        static let accelMaxGain: CGFloat = 2.5
+    }
+
+    private enum State: Equatable {
+        case idle
+        case oneFingerPending(canDrag: Bool, nextTapCount: Int)
+        case moving
+        case dragging
+        case twoFingerPending(canTap: Bool)
+        case twoFingerScroll
+        case twoFingerPinch
+        case ignoringAfterTwoFinger
+    }
+
+    private var state: State = .idle
+
+    // Single-finger tracking
+    private var firstFingerDownTime: UInt64 = 0
+    private var oneFingerDownPosition: CGPoint = .zero
+    private var recoveredPosition: CGPoint = .zero
+    private var lastSampleTime: UInt64 = 0
+    private var smoothedVelocity: CGFloat?
+
+    // Multi-tap chain
+    private var lastTapUpTime: UInt64?
+    private var lastTapPosition: CGPoint = .zero
+    private var lastTapCount: Int = 0
+
+    // Two-finger tracking
+    private var twoFingerStartMidpoint: CGPoint = .zero
+    private var twoFingerLastMidpoint: CGPoint = .zero
+    private var twoFingerStartDistance: CGFloat = 0
+    private var twoFingerLastDistance: CGFloat = 0
+    private var twoFingerLastTime: UInt64 = 0
+    private var scrollRemainderX: CGFloat = 0
+    private var scrollRemainderY: CGFloat = 0
+    private var zoomRemainder: CGFloat = 0
+    private var scrollVelocityX: CGFloat = 0
+    private var scrollVelocityY: CGFloat = 0
+    private var hasScrollVelocity: Bool = false
+    private var lastScrollSampleTime: UInt64?
+
+    mutating func handle(p1: CGPoint, p2: CGPoint, pointerCount: Int, action: Int, now: UInt64) -> [TrackpadAction] {
+        guard pointerCount >= 1 else { return [] }
+        if pointerCount >= 2 {
+            return handleTwoFinger(p1: p1, p2: p2, action: action, now: now)
+        }
+        return handleOneFinger(point: p1, action: action, now: now)
+    }
+
+    mutating func cancel() -> [TrackpadAction] {
+        let wasDragging = (state == .dragging)
+        resetAllState()
+        return wasDragging ? [.dragEnd] : []
+    }
+
+    // MARK: - Single-Finger Handling
+
+    private mutating func handleOneFinger(point: CGPoint, action: Int, now: UInt64) -> [TrackpadAction] {
+        switch action {
+        case 0:
+            return oneFingerDown(at: point, now: now)
+        case 1:
+            return oneFingerMove(to: point, now: now)
+        case 2:
+            return oneFingerUp(at: point, now: now)
+        default:
+            return []
+        }
+    }
+
+    private mutating func oneFingerDown(at point: CGPoint, now: UInt64) -> [TrackpadAction] {
+        var actions: [TrackpadAction] = []
+        if state == .dragging {
+            actions.append(.dragEnd)
+        }
+
+        let isTapContinuation: Bool
+        if let prevUp = lastTapUpTime,
+           now >= prevUp,
+           (now - prevUp) <= Constants.multiTapMaxIntervalNs,
+           hypot(point.x - lastTapPosition.x, point.y - lastTapPosition.y) <= Constants.multiTapMaxDistance {
+            isTapContinuation = true
+        } else {
+            isTapContinuation = false
+        }
+
+        let nextCount = isTapContinuation ? min(lastTapCount + 1, 3) : 1
+
+        firstFingerDownTime = now
+        oneFingerDownPosition = point
+        recoveredPosition = point
+        lastSampleTime = now
+        smoothedVelocity = nil
+        state = .oneFingerPending(canDrag: isTapContinuation, nextTapCount: nextCount)
+        return actions
+    }
+
+    private mutating func oneFingerMove(to predicted: CGPoint, now: UInt64) -> [TrackpadAction] {
+        switch state {
+        case .idle, .ignoringAfterTwoFinger:
+            return []
+        case .twoFingerPending, .twoFingerScroll, .twoFingerPinch:
+            state = .ignoringAfterTwoFinger
+            return []
+        case .oneFingerPending, .moving, .dragging:
+            break
+        }
+
+        let dtNs = now >= lastSampleTime ? (now - lastSampleTime) : 0
+        let dt = max(CGFloat(dtNs) / 1_000_000_000, Constants.minDtSeconds)
+        let k = Constants.predictionLeadSeconds / dt
+
+        // Invert Android 1-finger prediction: c_n = (p_n + k * c_{n-1}) / (1 + k)
+        // Written in delta form for numerical stability on abrupt stops.
+        let deltaX = (predicted.x - recoveredPosition.x) / (1 + k)
+        let deltaY = (predicted.y - recoveredPosition.y) / (1 + k)
+        let recovered = CGPoint(x: recoveredPosition.x + deltaX, y: recoveredPosition.y + deltaY)
+        recoveredPosition = recovered
+        lastSampleTime = now
+
+        switch state {
+        case .oneFingerPending(let canDrag, _):
+            let distFromDown = hypot(recovered.x - oneFingerDownPosition.x, recovered.y - oneFingerDownPosition.y)
+            if distFromDown > Constants.slop {
+                clearTapChain()
+                if canDrag {
+                    state = .dragging
+                    return [.dragBegin]
+                }
+                state = .moving
+                return []
+            }
+            return []
+
+        case .moving, .dragging:
+            guard deltaX != 0 || deltaY != 0 else { return [] }
+            let rawSpeed = hypot(deltaX, deltaY) / dt
+            let velocity: CGFloat
+            if let prevVelocity = smoothedVelocity {
+                velocity = 0.5 * rawSpeed + 0.5 * prevVelocity
+            } else {
+                velocity = rawSpeed
+            }
+            smoothedVelocity = velocity
+
+            let gain = pointerSpeed * acceleration(for: velocity)
+            return [.move(dx: deltaX * gain, dy: deltaY * gain)]
+
+        default:
+            return []
+        }
+    }
+
+    private mutating func oneFingerUp(at point: CGPoint, now: UInt64) -> [TrackpadAction] {
+        switch state {
+        case .idle:
+            return []
+
+        case .ignoringAfterTwoFinger:
+            state = .idle
+            return []
+
+        case .oneFingerPending(_, let nextTapCount):
+            let elapsed = now >= firstFingerDownTime ? (now - firstFingerDownTime) : UInt64.max
+            let dist = hypot(point.x - oneFingerDownPosition.x, point.y - oneFingerDownPosition.y)
+            state = .idle
+            if dist <= Constants.slop && elapsed <= Constants.tapMaxDurationNs {
+                lastTapUpTime = now
+                lastTapPosition = point
+                lastTapCount = nextTapCount
+                return [.click(count: nextTapCount)]
+            }
+            clearTapChain()
+            return []
+
+        case .moving:
+            state = .idle
+            return []
+
+        case .dragging:
+            state = .idle
+            return [.dragEnd]
+
+        case .twoFingerPending, .twoFingerScroll, .twoFingerPinch:
+            state = .idle
+            return []
+        }
+    }
+
+    // MARK: - Two-Finger Handling
+
+    private mutating func handleTwoFinger(p1: CGPoint, p2: CGPoint, action: Int, now: UInt64) -> [TrackpadAction] {
+        let midpoint = CGPoint(x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5)
+        let distance = hypot(p2.x - p1.x, p2.y - p1.y)
+
+        switch action {
+        case 0:
+            var actions: [TrackpadAction] = []
+            let canTap: Bool
+            switch state {
+            case .idle:
+                firstFingerDownTime = now
+                canTap = true
+            case .oneFingerPending:
+                canTap = true
+            case .dragging:
+                actions.append(.dragEnd)
+                canTap = false
+            case .moving, .twoFingerPending, .twoFingerScroll, .twoFingerPinch, .ignoringAfterTwoFinger:
+                canTap = false
+            }
+
+            clearTapChain()
+            anchorTwoFinger(midpoint: midpoint, distance: distance, now: now, canTap: canTap)
+            return actions
+
+        case 1:
+            if state == .ignoringAfterTwoFinger {
+                anchorTwoFinger(midpoint: midpoint, distance: distance, now: now, canTap: false)
+                return []
+            }
+            guard state == .twoFingerPending(canTap: true)
+                    || state == .twoFingerPending(canTap: false)
+                    || state == .twoFingerScroll
+                    || state == .twoFingerPinch else {
+                return []
+            }
+
+            if case .twoFingerPending = state {
+                let distChange = abs(distance - twoFingerStartDistance)
+                let midTravel = hypot(midpoint.x - twoFingerStartMidpoint.x, midpoint.y - twoFingerStartMidpoint.y)
+                if distChange > Constants.pinchThreshold && distChange > midTravel {
+                    state = .twoFingerPinch
+                } else if midTravel > Constants.scrollThreshold {
+                    state = .twoFingerScroll
+                }
+            }
+
+            var actions: [TrackpadAction] = []
+            switch state {
+            case .twoFingerScroll:
+                let rawDX = (midpoint.x - twoFingerLastMidpoint.x) * Constants.scrollSensitivity
+                let rawDY = (midpoint.y - twoFingerLastMidpoint.y) * Constants.scrollSensitivity
+
+                let dtNs = now >= twoFingerLastTime ? (now - twoFingerLastTime) : 0
+                let dtMs = max(CGFloat(dtNs) / 1_000_000, Constants.minDtSeconds * 1000)
+                let instVX = rawDX * (16 / dtMs)
+                let instVY = rawDY * (16 / dtMs)
+                if hasScrollVelocity {
+                    scrollVelocityX = 0.5 * instVX + 0.5 * scrollVelocityX
+                    scrollVelocityY = 0.5 * instVY + 0.5 * scrollVelocityY
+                } else {
+                    scrollVelocityX = instVX
+                    scrollVelocityY = instVY
+                    hasScrollVelocity = true
+                }
+                lastScrollSampleTime = now
+
+                scrollRemainderX += rawDX
+                scrollRemainderY += rawDY
+                let intX = Int32(scrollRemainderX)
+                let intY = Int32(scrollRemainderY)
+                scrollRemainderX -= CGFloat(intX)
+                scrollRemainderY -= CGFloat(intY)
+                if intX != 0 || intY != 0 {
+                    actions.append(.scroll(dx: intX, dy: intY))
+                }
+
+            case .twoFingerPinch:
+                let rawZoom = (distance - twoFingerLastDistance) * Constants.zoomSensitivity
+                zoomRemainder += rawZoom
+                let intZoom = Int32(zoomRemainder)
+                zoomRemainder -= CGFloat(intZoom)
+                if intZoom != 0 {
+                    actions.append(.zoom(intZoom))
+                }
+
+            default:
+                break
+            }
+
+            twoFingerLastMidpoint = midpoint
+            twoFingerLastDistance = distance
+            twoFingerLastTime = now
+            return actions
+
+        case 2:
+            switch state {
+            case .twoFingerPending(let canTap):
+                state = .ignoringAfterTwoFinger
+                if canTap,
+                   now >= firstFingerDownTime,
+                   (now - firstFingerDownTime) <= Constants.twoFingerTapMaxDurationNs {
+                    return [.rightClick]
+                }
+                return []
+
+            case .twoFingerScroll:
+                state = .ignoringAfterTwoFinger
+                if let lastTime = lastScrollSampleTime,
+                   now >= lastTime,
+                   (now - lastTime) < Constants.momentumMaxDelayNs,
+                   hypot(scrollVelocityX, scrollVelocityY) > Constants.momentumMinSpeed {
+                    return [.momentum(vx: scrollVelocityX, vy: scrollVelocityY)]
+                }
+                return []
+
+            case .twoFingerPinch:
+                state = .ignoringAfterTwoFinger
+                return []
+
+            case .ignoringAfterTwoFinger, .idle, .oneFingerPending, .moving, .dragging:
+                return []
+            }
+
+        default:
+            return []
+        }
+    }
+
+    // MARK: - Helpers
+
+    private mutating func anchorTwoFinger(midpoint: CGPoint, distance: CGFloat, now: UInt64, canTap: Bool) {
+        twoFingerStartMidpoint = midpoint
+        twoFingerLastMidpoint = midpoint
+        twoFingerStartDistance = distance
+        twoFingerLastDistance = distance
+        twoFingerLastTime = now
+        scrollRemainderX = 0
+        scrollRemainderY = 0
+        zoomRemainder = 0
+        scrollVelocityX = 0
+        scrollVelocityY = 0
+        hasScrollVelocity = false
+        lastScrollSampleTime = nil
+        state = .twoFingerPending(canTap: canTap)
+    }
+
+    private mutating func clearTapChain() {
+        lastTapUpTime = nil
+        lastTapPosition = .zero
+        lastTapCount = 0
+    }
+
+    private mutating func resetAllState() {
+        state = .idle
+        firstFingerDownTime = 0
+        oneFingerDownPosition = .zero
+        recoveredPosition = .zero
+        lastSampleTime = 0
+        smoothedVelocity = nil
+        clearTapChain()
+        twoFingerStartMidpoint = .zero
+        twoFingerLastMidpoint = .zero
+        twoFingerStartDistance = 0
+        twoFingerLastDistance = 0
+        twoFingerLastTime = 0
+        scrollRemainderX = 0
+        scrollRemainderY = 0
+        zoomRemainder = 0
+        scrollVelocityX = 0
+        scrollVelocityY = 0
+        hasScrollVelocity = false
+        lastScrollSampleTime = nil
+    }
+
+    private func acceleration(for speed: CGFloat) -> CGFloat {
+        if speed <= Constants.accelMinSpeed {
+            return Constants.accelMinGain
+        }
+        if speed >= Constants.accelMaxSpeed {
+            return Constants.accelMaxGain
+        }
+        let ratio = (speed - Constants.accelMinSpeed) / (Constants.accelMaxSpeed - Constants.accelMinSpeed)
+        return Constants.accelMinGain + (Constants.accelMaxGain - Constants.accelMinGain) * ratio
+    }
+}
+
+func clampedCursor(from current: CGPoint, dx: CGFloat, dy: CGFloat, displays: [CGRect]) -> CGPoint {
+    guard !displays.isEmpty else { return current }
+    let target = CGPoint(x: current.x + dx, y: current.y + dy)
+    if displays.contains(where: { $0.contains(target) }) {
+        return target
+    }
+
+    let anchorRect: CGRect
+    if let containing = displays.first(where: { $0.contains(current) }) {
+        anchorRect = containing
+    } else {
+        anchorRect = displays.min { lhs, rhs in
+            squaredDistance(from: current, to: lhs) < squaredDistance(from: current, to: rhs)
+        } ?? displays[0]
+    }
+
+    return clamp(target, to: anchorRect)
+}
+
+private func clamp(_ point: CGPoint, to rect: CGRect) -> CGPoint {
+    let maxX = max(rect.minX, rect.maxX - 1)
+    let maxY = max(rect.minY, rect.maxY - 1)
+    return CGPoint(
+        x: min(max(point.x, rect.minX), maxX),
+        y: min(max(point.y, rect.minY), maxY)
+    )
+}
+
+private func squaredDistance(from point: CGPoint, to rect: CGRect) -> CGFloat {
+    let clamped = clamp(point, to: rect)
+    let dx = point.x - clamped.x
+    let dy = point.y - clamped.y
+    return dx * dx + dy * dy
+}
