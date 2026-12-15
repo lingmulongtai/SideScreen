@@ -4,7 +4,7 @@
 >
 > This is a modified fork of [SideScreen](https://github.com/tranvuongquocdat/SideScreen) (changed December 2026) that adds a macOS-host **Trackpad** touch mode so your Android tablet surface works like a relative laptop trackpad instead of jumping the cursor to the tap point. No Android client or wire-protocol changes are required.
 >
-> - **Trackpad mode**: relative cursor movement with pointer speed (0.5×–3.0×) and velocity acceleration, multi-display cursor crossing, and inversion of Android's 1-finger touch prediction. Enable it in **Settings → General → Touch Control → Touch Mode → Trackpad**.
+> - **Trackpad mode**: relative cursor movement with pointer speed (0.5×–3.0×) and velocity acceleration, adjustable scroll speed (0.2×–3.0×) and natural scrolling toggle, multi-display cursor crossing, and inversion of Android's 1-finger touch prediction. Enable it in **Settings → General → Touch Control → Touch Mode → Trackpad**.
 > - **Gestures**:
 >   - 1-finger drag — move cursor
 >   - Tap — left click (supports double- and triple-click)
@@ -203,7 +203,7 @@ First-time setup still needs a screen once to grant Screen Recording permission;
 | HiDPI (Retina) | On/Off | Off |
 | Gaming Boost | On/Off (1 Gbps, 120 Hz) | Off |
 | Touch Input | On/Off | On |
-| Touch Mode | Direct, Trackpad (Pointer Speed 0.5×–3.0×) | Direct (1.0×) |
+| Touch Mode | Direct, Trackpad (Pointer Speed 0.5×–3.0×, Scroll Speed 0.2×–3.0×, Natural Scrolling On/Off) | Direct (1.0×, 1.0×, On) |
 
 ---
 
